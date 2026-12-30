@@ -1,0 +1,503 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Lightweight Keycloak on ECS Fargate + Aurora PostgreSQL Serverless v2 (AWS China, cn-northwest-1).
+  OIDC IdP for AgentCore agents and the memory service. HTTP now, HTTPS later by filling
+  PublicHostname + CertificateArn (no architecture change).
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  VpcCidr:
+    Type: String
+    Description: CIDR of the VPC; allowed to reach the ALB (agents / memory service in the same VPC).
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two subnets in different AZs (ALB, tasks, Aurora).
+  AllowedCidr:
+    Type: String
+    Description: Client CIDR allowed to reach the ALB and the admin console (e.g. 1.2.3.4/32).
+  AlbScheme:
+    Type: String
+    Default: internet-facing
+    AllowedValues: [internet-facing, internal]
+  HttpPort:
+    Type: Number
+    Default: 80
+  PublicHostname:
+    Type: String
+    Default: ''
+    Description: Public DNS name (empty = use the ALB DNS name).
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: ACM/IAM server certificate ARN (empty = HTTP only). Requires PublicHostname.
+  KeycloakVersion:
+    Type: String
+    Default: 26.8.4
+  DesiredCount:
+    Type: Number
+    Default: 1
+  TaskCpu:
+    Type: String
+    Default: '1024'
+  TaskMemory:
+    Type: String
+    Default: '2048'
+  AssignPublicIp:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+  DbEngineVersion:
+    Type: String
+    Default: '16.13'
+  DbMinCapacity:
+    Type: Number
+    Default: 0
+    Description: Aurora Serverless v2 min ACU. 0 = auto-pause (cold start of ~15s+).
+  DbMaxCapacity:
+    Type: Number
+    Default: 2
+  DbPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Passed by scripts/deploy.sh (also stored in SSM keycloak-cn-db-password).
+  AdminPasswordParamName:
+    Type: String
+    Default: keycloak-cn-admin-password
+  DbPasswordParamName:
+    Type: String
+    Default: keycloak-cn-db-password
+
+Rules:
+  CertNeedsHostname:
+    RuleCondition: !Not [!Equals [!Ref CertificateArn, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref PublicHostname, '']]
+        AssertDescription: CertificateArn requires PublicHostname.
+
+Conditions:
+  HasHostname: !Not [!Equals [!Ref PublicHostname, '']]
+  HttpsOn: !And [!Not [!Equals [!Ref CertificateArn, '']], !Not [!Equals [!Ref PublicHostname, '']]]
+  PortIs80: !Equals [!Ref HttpPort, 80]
+
+Resources:
+  # ---------------- build pipeline ----------------
+  BuildBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      BucketName: !Sub ${AWS::StackName}-build-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+
+  Repository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Delete
+    Properties:
+      RepositoryName: !Sub ${AWS::StackName}/keycloak
+      EmptyOnDelete: true
+
+  BuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /codebuild/${AWS::StackName}
+      RetentionInDays: 14
+
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/codebuild/${AWS::StackName}:*
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub ${BuildBucket.Arn}/*
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !GetAtt Repository.Arn
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub ${AWS::StackName}-image
+      ServiceRole: !GetAtt BuildRole.Arn
+      Artifacts: {Type: NO_ARTIFACTS}
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - {Name: REPO_URI, Value: !GetAtt Repository.RepositoryUri}
+          - {Name: KC_VERSION, Value: !Ref KeycloakVersion}
+      Source:
+        Type: S3
+        Location: !Sub ${BuildBucket}/source.zip
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - aws ecr get-login-password | docker login --username AWS --password-stdin "${REPO_URI%%/*}"
+            build:
+              commands:
+                - docker build -f docker/Dockerfile --build-arg KC_VERSION="$KC_VERSION" -t "$REPO_URI:$KC_VERSION" docker
+            post_build:
+              commands:
+                - docker push "$REPO_URI:$KC_VERSION"
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref BuildLogGroup
+      TimeoutInMinutes: 30
+
+  # ---------------- security groups ----------------
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Keycloak ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: !Ref HttpPort, ToPort: !Ref HttpPort, CidrIp: !Ref AllowedCidr}
+        - {IpProtocol: tcp, FromPort: !Ref HttpPort, ToPort: !Ref HttpPort, CidrIp: !Ref VpcCidr}
+
+  AlbSgHttps:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HttpsOn
+    Properties:
+      GroupId: !Ref AlbSg
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      CidrIp: !Ref AllowedCidr
+
+  AlbSgHttpsVpc:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HttpsOn
+    Properties:
+      GroupId: !Ref AlbSg
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      CidrIp: !Ref VpcCidr
+
+  TaskSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Keycloak tasks
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref AlbSg}
+        - {IpProtocol: tcp, FromPort: 9000, ToPort: 9000, SourceSecurityGroupId: !Ref AlbSg}
+
+  # Infinispan jdbc-ping clustering between tasks
+  TaskSgSelf:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref TaskSg
+      IpProtocol: tcp
+      FromPort: 7800
+      ToPort: 7800
+      SourceSecurityGroupId: !Ref TaskSg
+
+  DbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Keycloak Aurora
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref TaskSg}
+
+  # ---------------- database ----------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Keycloak
+      SubnetIds: !Ref SubnetIds
+
+  DbCluster:
+    Type: AWS::RDS::DBCluster
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: aurora-postgresql
+      EngineVersion: !Ref DbEngineVersion
+      DatabaseName: keycloak
+      MasterUsername: keycloak
+      MasterUserPassword: !Ref DbPassword
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VpcSecurityGroupIds: [!Ref DbSg]
+      StorageEncrypted: true
+      BackupRetentionPeriod: 7
+      ServerlessV2ScalingConfiguration:
+        MinCapacity: !Ref DbMinCapacity
+        MaxCapacity: !Ref DbMaxCapacity
+
+  DbInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBClusterIdentifier: !Ref DbCluster
+      DBInstanceClass: db.serverless
+      Engine: aurora-postgresql
+      PubliclyAccessible: false
+
+  # ---------------- load balancer ----------------
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: !Ref AlbScheme
+      Subnets: !Ref SubnetIds
+      SecurityGroups: [!Ref AlbSg]
+      LoadBalancerAttributes:
+        - {Key: idle_timeout.timeout_seconds, Value: '60'}
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: '9000'
+      HealthCheckPath: /health/ready
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 5
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: !Ref HttpPort
+      Protocol: HTTP
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HttpsOn
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  # Admin console + master realm: only AllowedCidr (VPC clients get 403 there).
+  HttpAdminAllow:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 10
+      Conditions:
+        - {Field: path-pattern, PathPatternConfig: {Values: [/admin, '/admin/*', /realms/master, '/realms/master/*']}}
+        - {Field: source-ip, SourceIpConfig: {Values: [!Ref AllowedCidr]}}
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  HttpAdminDeny:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 20
+      Conditions:
+        - {Field: path-pattern, PathPatternConfig: {Values: [/admin, '/admin/*', /realms/master, '/realms/master/*']}}
+      Actions:
+        - Type: fixed-response
+          FixedResponseConfig: {StatusCode: '403', ContentType: text/plain, MessageBody: Forbidden}
+
+  HttpsAdminAllow:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: HttpsOn
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 10
+      Conditions:
+        - {Field: path-pattern, PathPatternConfig: {Values: [/admin, '/admin/*', /realms/master, '/realms/master/*']}}
+        - {Field: source-ip, SourceIpConfig: {Values: [!Ref AllowedCidr]}}
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  HttpsAdminDeny:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: HttpsOn
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 20
+      Conditions:
+        - {Field: path-pattern, PathPatternConfig: {Values: [/admin, '/admin/*', /realms/master, '/realms/master/*']}}
+      Actions:
+        - Type: fixed-response
+          FixedResponseConfig: {StatusCode: '403', ContentType: text/plain, MessageBody: Forbidden}
+
+  # ---------------- ECS ----------------
+  Cluster:
+    Type: AWS::ECS::Cluster
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${AWS::StackName}
+      RetentionInDays: 14
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ssm-secrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ssm:GetParameters, ssm:GetParameter]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AdminPasswordParamName}
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${DbPasswordParamName}
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${AWS::StackName}
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: keycloak
+          Image: !Sub ${Repository.RepositoryUri}:${KeycloakVersion}
+          Essential: true
+          Command: [start, --optimized]
+          PortMappings:
+            - {ContainerPort: 8080}
+            - {ContainerPort: 9000}
+          Environment:
+            - {Name: KC_DB, Value: postgres}
+            - {Name: KC_DB_URL, Value: !Sub 'jdbc:postgresql://${DbCluster.Endpoint.Address}:5432/keycloak'}
+            - {Name: KC_DB_URL_PROPERTIES, Value: '?connectTimeout=120&loginTimeout=120&socketTimeout=120'}
+            - {Name: KC_DB_USERNAME, Value: keycloak}
+            - {Name: KC_BOOTSTRAP_ADMIN_USERNAME, Value: admin}
+            - {Name: KC_PROXY_HEADERS, Value: xforwarded}
+            - {Name: KC_HTTP_ENABLED, Value: 'true'}
+            - {Name: KC_HEALTH_ENABLED, Value: 'true'}
+            - Name: KC_HOSTNAME
+              Value: !If
+                - HttpsOn
+                - !Sub https://${PublicHostname}
+                - !If
+                  - HasHostname
+                  - !Sub
+                    - http://${PublicHostname}${Suffix}
+                    - Suffix: !If [PortIs80, '', !Sub ':${HttpPort}']
+                  - !Sub
+                    - http://${Alb.DNSName}${Suffix}
+                    - Suffix: !If [PortIs80, '', !Sub ':${HttpPort}']
+            - Name: KC_HOSTNAME_BACKCHANNEL_DYNAMIC
+              Value: !If [HasHostname, 'true', 'false']
+          Secrets:
+            - Name: KC_DB_PASSWORD
+              ValueFrom: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${DbPasswordParamName}
+            - Name: KC_BOOTSTRAP_ADMIN_PASSWORD
+              ValueFrom: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AdminPasswordParamName}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: keycloak
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: [HttpListener, DbInstance]
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref DesiredCount
+      TaskDefinition: !Ref TaskDefinition
+      HealthCheckGracePeriodSeconds: 600
+      DeploymentConfiguration: {MinimumHealthyPercent: 100, MaximumPercent: 200}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: !Ref AssignPublicIp
+          SecurityGroups: [!Ref TaskSg]
+          Subnets: !Ref SubnetIds
+      LoadBalancers:
+        - {ContainerName: keycloak, ContainerPort: 8080, TargetGroupArn: !Ref TargetGroup}
+
+Outputs:
+  BuildBucketName: {Value: !Ref BuildBucket}
+  BuildProjectName: {Value: !Ref BuildProject}
+  RepositoryUri: {Value: !GetAtt Repository.RepositoryUri}
+  ClusterName: {Value: !Ref Cluster}
+  ServiceName: {Value: !GetAtt Service.Name}
+  AlbDnsName: {Value: !GetAtt Alb.DNSName}
+  KeycloakUrl:
+    Value: !If
+      - HttpsOn
+      - !Sub https://${PublicHostname}
+      - !If
+        - HasHostname
+        - !Sub
+          - http://${PublicHostname}${Suffix}
+          - Suffix: !If [PortIs80, '', !Sub ':${HttpPort}']
+        - !Sub
+          - http://${Alb.DNSName}${Suffix}
+          - Suffix: !If [PortIs80, '', !Sub ':${HttpPort}']
+  IssuerUrl:
+    Value: !If
+      - HttpsOn
+      - !Sub https://${PublicHostname}/realms/agents
+      - !If
+        - HasHostname
+        - !Sub
+          - http://${PublicHostname}${Suffix}/realms/agents
+          - Suffix: !If [PortIs80, '', !Sub ':${HttpPort}']
+        - !Sub
+          - http://${Alb.DNSName}${Suffix}/realms/agents
+          - Suffix: !If [PortIs80, '', !Sub ':${HttpPort}']
+  DbEndpoint: {Value: !GetAtt DbCluster.Endpoint.Address}

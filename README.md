@@ -56,9 +56,9 @@
 ## 一键部署
 
 ```bash
-export VPC_ID=vpc-0e53e1e6ae78f260a
-export SUBNET_IDS=subnet-0532f8fd44bb85b91,subnet-03c482276ec592a29
-export VPC_CIDR=10.99.0.0/16
+export VPC_ID=vpc-03764bae8ab3fd239
+export SUBNET_IDS=subnet-0e92ef50cdba70a25,subnet-0cf360d29788475d6
+export VPC_CIDR=10.98.0.0/16
 export ALLOWED_CIDR=<你的出口IP>/32       # 你的出口 IP/32
 ./scripts/deploy.sh
 ```
@@ -132,13 +132,11 @@ OIDC_AUDIENCE=memory-api
 ## 清理
 
 ```bash
-aws cloudformation delete-stack --stack-name keycloak-cn --region cn-northwest-1
-# S3 桶需先清空: aws s3 rm s3://keycloak-cn-build-<账号>-cn-northwest-1 --recursive
-# ECR 仓库带 EmptyOnDelete,会自动清空。
+./scripts/destroy.sh                                   # 清空 S3 桶/ECR,删栈并等待完成
+DELETE_SNAPSHOT=yes DELETE_SSM=yes ./scripts/destroy.sh  # 同时删 Aurora 最终快照 (keycloak-cn-snapshot-dbcluster-*) 与 keycloak-cn-* SSM 参数
 ```
-Aurora 删除时会留一份最终快照 (DeletionPolicy Snapshot),不需要请手动删快照。SSM 参数不由栈管理:
-`for n in admin-password db-password agent-app-secret user-alice user-bob; do aws ssm delete-parameter --name keycloak-cn-$n --region cn-northwest-1; done`
-(DB 密码参数删了就无法用快照之外的方式复用,注意顺序。)
+
+脚本只用 aws CLI。栈删除含 Aurora 实例/集群,约 20 分钟。默认保留最终快照和 SSM 参数;重新部署时 deploy.sh 会复用已有 SSM 密码 (新集群用同一 DB 密码创建),bootstrap_realm.py 会更新 client secret 并重置用户密码。已实测: 删除旧 VPC 上的栈、删快照,再部署到新 VPC。
 
 ## 费用提示
 

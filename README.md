@@ -39,7 +39,8 @@
 | VpcId / SubnetIds / VpcCidr | 必填 | 复用现有 VPC,至少两个不同 AZ 子网。VpcCidr 放行同 VPC 内的 Agent/记忆服务 |
 | AllowedCidr | 必填 | 允许访问 ALB 与管理控制台的客户端 CIDR |
 | AlbScheme | internet-facing | `internet-facing` / `internal` |
-| HttpPort | 80 | HTTP 监听端口 |
+| EnableInternalAlb | true | 额外建一个 internal ALB (仅 VpcCidr 可访问,`/admin*` 与 `/realms/master*` 返回 403),给同 VPC 服务取 JWKS |
+| HttpPort | 80 | HTTP 监听端口 (公网与内网 ALB 共用) |
 | PublicHostname | 空 | 空=用 ALB DNS |
 | CertificateArn | 空 | 空=仅 HTTP;非空必须同时填 PublicHostname |
 | KeycloakVersion | 26.8.4 | 同时作为镜像 tag |
@@ -110,6 +111,20 @@ curl -s "$ISSUER/.well-known/openid-configuration" | jq '{issuer,jwks_uri}'
 5. **issuer 会变** (`http://<ALB DNS>/realms/agents` → `https://id.example.cn/realms/agents`),旧 token 失效。必须同步更新: 记忆服务 `OIDC_ISSUER`、AgentCore Runtime `discoveryUrl` (及已缓存的配置),重新签发 token。
 6. 若要外部 (如 AgentCore) 访问,HTTPS 监听对 AllowedCidr/VpcCidr 之外仍被 ALB 安全组挡住;需要时把 `AllowedCidr` 改为 `0.0.0.0/0`,管理端点仍由监听规则限制为原 AllowedCidr 之外 403 (注意此时 AllowedCidr 也决定了管理员来源,建议另行拆分参数)。
 
+## 内网入口 (同 VPC 取 JWKS)
+
+同 VPC 的任务按公网 ALB DNS 访问时流量走 IGW,源地址是任务公网 IP,不在 VpcCidr 内,会被安全组拒绝。所以 `EnableInternalAlb=true` (默认) 时再建一个 internal ALB,ECS 服务同时挂两个目标组,安全组只放行 VpcCidr,监听规则把 `/admin*`、`/realms/master*` 挡成 403,只暴露 realm 的 OIDC 端点。
+
+栈输出: `InternalBaseUrl` (`http://<internal alb dns>[:port]`)、`InternalJwksUrl` (`<InternalBaseUrl>/realms/agents/protocol/openid-connect/certs`)。issuer 不变,仍是公网地址 (`KC_HOSTNAME` 未改)。
+
+记忆服务配置:
+
+```
+OIDC_ISSUER=<IssuerUrl>          # 公网 issuer, 须与 token 的 iss 完全一致
+OIDC_JWKS_URL=<InternalJwksUrl>  # 内网取 JWKS
+OIDC_AUDIENCE=memory-api
+```
+
 ## 管理控制台访问控制
 
 同一个 ALB 上有两层: ① 安全组只放行 AllowedCidr + VpcCidr;② 监听规则: `/admin*` 与 `/realms/master*` 仅源 IP ∈ AllowedCidr 时转发,其余 403 (所以 VPC 内的服务只能用 `agents` realm,不能碰管理端)。登录控制台: `<KeycloakUrl>/admin/`,用户 `admin`,密码在 SSM `keycloak-cn-admin-password`。
@@ -142,3 +157,4 @@ Aurora 删除时会留一份最终快照 (DeletionPolicy Snapshot),不需要请�
 - HTTP 模式下 Keycloak 默认对非内网来源要求 HTTPS (`sslRequired=external`)。`bootstrap_realm.py` 在 URL 为 http:// 时,首次取 admin token 会带内网的 `X-Forwarded-For` 引导,并把 master 与 agents realm 设为 `sslRequired=none`;改用 HTTPS 后重跑脚本会把 agents 设回 `external` (master 需在控制台手动改回)。
 - 验证: `python3 scripts/verify_tokens.py` (取 alice/bob token,只打印 claims,并检查 discovery/JWKS)。
 - aud 中除 `memory-api` 外还有 Keycloak 默认的 `account` (realm roles audience resolve);记忆服务应校验 aud 包含 `memory-api`。
+- 内网入口验证: 在同 VPC 用一次性 Fargate 任务访问 InternalBaseUrl,JWKS 返回 200 且 2 个 key,`/admin`、`/realms/master` 均 403。内网 ALB 仅 HTTP,JWKS 通过内网 Host 取到 (KC_HOSTNAME 为完整 URL,不影响 JWKS 端点响应)。

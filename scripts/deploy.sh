@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 一键部署 Keycloak (cn-northwest-1)。不会打印任何密码。
 # 必填环境变量: VPC_ID SUBNET_IDS(逗号分隔) VPC_CIDR ALLOWED_CIDR
-# 可选: STACK REGION ALB_SCHEME HTTP_PORT PUBLIC_HOSTNAME CERTIFICATE_ARN DESIRED_COUNT
+# 可选: STACK REGION ENABLE_INTERNAL_ALB ALB_SCHEME HTTP_PORT PUBLIC_HOSTNAME CERTIFICATE_ARN DESIRED_COUNT
 #       DB_MIN_CAPACITY DB_MAX_CAPACITY ASSIGN_PUBLIC_IP KC_VERSION FORCE_BUILD=1
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -34,7 +34,7 @@ deploy() {  # $1 = DesiredCount
     --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset \
     --parameter-overrides \
       VpcId="$VPC_ID" VpcCidr="$VPC_CIDR" SubnetIds="$SUBNET_IDS" AllowedCidr="$ALLOWED_CIDR" \
-      AlbScheme="${ALB_SCHEME:-internet-facing}" HttpPort="${HTTP_PORT:-80}" \
+      AlbScheme="${ALB_SCHEME:-internet-facing}" EnableInternalAlb="${ENABLE_INTERNAL_ALB:-true}" HttpPort="${HTTP_PORT:-80}" \
       PublicHostname="${PUBLIC_HOSTNAME:-}" CertificateArn="${CERTIFICATE_ARN:-}" \
       KeycloakVersion="$KC_VERSION" DesiredCount="$1" \
       AssignPublicIp="${ASSIGN_PUBLIC_IP:-ENABLED}" \

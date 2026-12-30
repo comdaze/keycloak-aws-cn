@@ -20,6 +20,11 @@ Parameters:
     Type: String
     Default: internet-facing
     AllowedValues: [internet-facing, internal]
+  EnableInternalAlb:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Add an internal ALB (VpcCidr only, no admin paths) for in-VPC JWKS access.
   HttpPort:
     Type: Number
     Default: 80
@@ -79,6 +84,7 @@ Rules:
 Conditions:
   HasHostname: !Not [!Equals [!Ref PublicHostname, '']]
   HttpsOn: !And [!Not [!Equals [!Ref CertificateArn, '']], !Not [!Equals [!Ref PublicHostname, '']]]
+  InternalOn: !Equals [!Ref EnableInternalAlb, 'true']
   PortIs80: !Equals [!Ref HttpPort, 80]
 
 Resources:
@@ -209,6 +215,35 @@ Resources:
       ToPort: 443
       CidrIp: !Ref VpcCidr
 
+  InternalAlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: InternalOn
+    Properties:
+      GroupDescription: Keycloak internal ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: !Ref HttpPort, ToPort: !Ref HttpPort, CidrIp: !Ref VpcCidr}
+
+  TaskSgFromInternalAlb8080:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: InternalOn
+    Properties:
+      GroupId: !Ref TaskSg
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !Ref InternalAlbSg
+
+  TaskSgFromInternalAlb9000:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: InternalOn
+    Properties:
+      GroupId: !Ref TaskSg
+      IpProtocol: tcp
+      FromPort: 9000
+      ToPort: 9000
+      SourceSecurityGroupId: !Ref InternalAlbSg
+
   TaskSg:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -296,6 +331,56 @@ Resources:
       UnhealthyThresholdCount: 5
       TargetGroupAttributes:
         - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+
+  InternalAlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: InternalOn
+    Properties:
+      Type: application
+      Scheme: internal
+      Subnets: !Ref SubnetIds
+      SecurityGroups: [!Ref InternalAlbSg]
+
+  InternalTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: InternalOn
+    Properties:
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: '9000'
+      HealthCheckPath: /health/ready
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 5
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+
+  InternalListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: InternalOn
+    Properties:
+      LoadBalancerArn: !Ref InternalAlb
+      Port: !Ref HttpPort
+      Protocol: HTTP
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref InternalTargetGroup}
+
+  # Internal ALB exposes OIDC endpoints only: admin + master realm always 403.
+  InternalAdminDeny:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: InternalOn
+    Properties:
+      ListenerArn: !Ref InternalListener
+      Priority: 10
+      Conditions:
+        - {Field: path-pattern, PathPatternConfig: {Values: [/admin, '/admin/*', /realms/master, '/realms/master/*']}}
+      Actions:
+        - Type: fixed-response
+          FixedResponseConfig: {StatusCode: '403', ContentType: text/plain, MessageBody: Forbidden}
 
   HttpListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
@@ -453,7 +538,7 @@ Resources:
 
   Service:
     Type: AWS::ECS::Service
-    DependsOn: [HttpListener, DbInstance]
+    DependsOn: [HttpListener, InternalListener, DbInstance]
     Properties:
       Cluster: !Ref Cluster
       LaunchType: FARGATE
@@ -468,6 +553,10 @@ Resources:
           Subnets: !Ref SubnetIds
       LoadBalancers:
         - {ContainerName: keycloak, ContainerPort: 8080, TargetGroupArn: !Ref TargetGroup}
+        - !If
+          - InternalOn
+          - {ContainerName: keycloak, ContainerPort: 8080, TargetGroupArn: !Ref InternalTargetGroup}
+          - !Ref AWS::NoValue
 
 Outputs:
   BuildBucketName: {Value: !Ref BuildBucket}
@@ -500,4 +589,14 @@ Outputs:
         - !Sub
           - http://${Alb.DNSName}${Suffix}/realms/agents
           - Suffix: !If [PortIs80, '', !Sub ':${HttpPort}']
+  InternalBaseUrl:
+    Condition: InternalOn
+    Value: !Sub
+      - http://${InternalAlb.DNSName}${Suffix}
+      - Suffix: !If [PortIs80, '', !Sub ':${HttpPort}']
+  InternalJwksUrl:
+    Condition: InternalOn
+    Value: !Sub
+      - http://${InternalAlb.DNSName}${Suffix}/realms/agents/protocol/openid-connect/certs
+      - Suffix: !If [PortIs80, '', !Sub ':${HttpPort}']
   DbEndpoint: {Value: !GetAtt DbCluster.Endpoint.Address}
